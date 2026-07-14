@@ -9,8 +9,12 @@ import { fileURLToPath } from 'node:url';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
+// Occupy the port on 127.0.0.1 — the interface the proxy binds (server listens
+// on config.proxy.host ?? '127.0.0.1'). A bare listen(0) binds :: (IPv6 any),
+// which does NOT collide with the proxy's IPv4-loopback bind, so the proxy would
+// start instead of hitting EADDRINUSE and this test would hang.
 function listen(server) {
-  return new Promise(resolve => server.listen(0, () => resolve(server.address().port)));
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
 function close(server) {

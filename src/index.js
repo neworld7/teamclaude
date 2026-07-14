@@ -267,7 +267,9 @@ async function serverCommand() {
   const onListenError = err => handleServerListenError(err, port);
   server.once('error', onListenError);
 
-  server.listen(port, () => {
+  // Bind loopback by default — this fork dropped the host arg, so bare listen(port)
+  // binds all interfaces (LAN-exposed). Restore the secure default; config.proxy.host to override.
+  server.listen(port, config.proxy?.host || '127.0.0.1', () => {
     server.removeListener('error', onListenError);
     // Record runtime state so `teamclaude status/stop/restart` can find us, and
     // remove it on process exit (covers SIGINT/SIGTERM/TUI quit/normal exit). A
