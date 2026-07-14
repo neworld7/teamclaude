@@ -95,6 +95,12 @@ export class AccountManager {
     // no leak. The stored value is the account *object* (not its index, which
     // shifts on removeAccount); a stale entry is detected and ignored.
     this._affinity = new WeakMap();
+    // Per-model routing: learned map of request model → Set of model-scoped
+    // weekly window labels it reports (e.g. 'claude-fable-5' → {'7d_oi'}),
+    // populated from response headers. Lets a request for a model whose weekly
+    // window is exhausted on an account skip that account — without hardcoding
+    // model names or window labels.
+    this.modelWindowLabels = new Map();
   }
 
   /**
@@ -918,6 +924,66 @@ export class AccountManager {
     if (account.quota.unifiedStatus === 'rejected') return true;
     // Otherwise rely on measured utilization (unified or standard headers).
     return this._isNearQuota(account);
+  }
+
+  /**
+   * Is `account`'s UNIFIED (or standard) quota at/over threshold? Utilization
+   * only — unlike isExhausted() it ignores the per-response `unified-status:
+   * rejected` flag, which upstream also sets on a model-scoped (Fable) 429 even
+   * when the account's overall quota is fine. Used to tell a genuine account
+   * exhaustion apart from a Fable-only 429.
+   */
+  isUnifiedNearQuota(accountOrIndex) {
+    const account = this._resolve(accountOrIndex);
+    return account ? this._isNearQuota(account) : false;
+  }
+
+  /**
+   * Learn that requests for `model` report the model-scoped weekly window
+   * `label` (e.g. 'claude-fable-5' → '7d_oi'), observed from a response's
+   * rate-limit headers. Enables per-model routing to skip accounts whose window
+   * for THIS model is exhausted, without hardcoding model names or labels.
+   * Defensive: ignores non-string / empty args; the Set de-dupes.
+   */
+  noteModelWindow(model, label) {
+    if (typeof model !== 'string' || !model) return;
+    if (typeof label !== 'string' || !label) return;
+    let labels = this.modelWindowLabels.get(model);
+    if (!labels) { labels = new Set(); this.modelWindowLabels.set(model, labels); }
+    labels.add(label);
+  }
+
+  /**
+   * Is `account` at/over switchThreshold on any model-scoped weekly window that
+   * `model` is known (learned) to use? False when the model has no learned
+   * window, or the account has no data for that window (unknown = optimistic,
+   * so a never-probed account still gets a chance and learns from its own 429).
+   */
+  isModelWindowExhausted(accountOrIndex, model) {
+    const account = this._resolve(accountOrIndex);
+    if (!account || typeof model !== 'string') return false;
+    const labels = this.modelWindowLabels.get(model);
+    if (!labels) return false;
+    for (const label of labels) {
+      const win = account.quota.modelWeekly[label];
+      if (win && win.utilization != null && win.utilization >= this.switchThreshold) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Accounts to skip for a request of `model` because their model-scoped weekly
+   * window (the one `model` uses, e.g. Fable's 7d_oi) is exhausted — while other
+   * models on those accounts still work. Empty Set if the model has no learned
+   * window or none are exhausted. Unknown-quota accounts are NOT excluded.
+   */
+  modelWindowExhaustedAccounts(model) {
+    const out = new Set();
+    if (typeof model !== 'string' || !this.modelWindowLabels.has(model)) return out;
+    for (const account of this.accounts) {
+      if (this.isModelWindowExhausted(account, model)) out.add(account);
+    }
+    return out;
   }
 
   /**

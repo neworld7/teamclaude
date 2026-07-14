@@ -610,15 +610,38 @@ const envInt = (name, def) => {
   return Number.isFinite(v) ? v : def;
 };
 
+// Parse the target model from a buffered /v1/messages body (null if absent or
+// unparseable). Used for per-model (e.g. Fable) routing decisions.
+function parseRequestModel(body) {
+  try {
+    const m = JSON.parse(body.toString())?.model;
+    return typeof m === 'string' && m ? m : null;
+  } catch { return null; }
+}
+
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
 
   // Select account. On a failover retry (a prior account 429'd / 5xx'd for this
   // request) ctx.tried* is non-empty → pick a different account, skipping the
   // ones already tried.
-  const excludeForSelect = (ctx.tried429.size || ctx.tried5xx.size)
+  const requestModel = parseRequestModel(body);
+  const baseExclude = (ctx.tried429.size || ctx.tried5xx.size)
     ? new Set([...ctx.tried429, ...ctx.tried5xx])
     : null;
+  // Per-model routing: also skip accounts whose model-scoped weekly window (the
+  // one THIS request's model uses, e.g. Fable's 7d_oi) is exhausted, so a Fable
+  // request auto-routes to a Fable-available account instead of 429ing there.
+  // Applied only if it still leaves an account able to serve this request —
+  // never make routing worse than today when every account's window is spent.
+  let excludeForSelect = baseExclude;
+  if (requestModel) {
+    const modelExhausted = accountManager.modelWindowExhaustedAccounts(requestModel);
+    if (modelExhausted.size) {
+      const eff = new Set([...(baseExclude || []), ...modelExhausted]);
+      if (accountManager.anyUsable(eff) || accountManager.anyCapped(eff)) excludeForSelect = eff;
+    }
+  }
 
   // Reserve a per-account concurrency slot. On a 401 same-account refresh-retry
   // the slot is already held (ctx.held set, exclude unchanged) → reuse it.
@@ -788,8 +811,16 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     // probes to refresh the Fable weekly numbers — used by the template-upgrade
     // decision in the request handler. Request-scoped: any attempt's headers
     // prove the property, since the request shape is identical across failovers.
-    if (Object.keys(rateLimitHeaders).some(k => k.startsWith('anthropic-ratelimit-unified-7d_'))) {
-      ctx.sawModelWeekly = true;
+    // Model-scoped weekly window headers (7d_<label>, e.g. 7d_oi) both flag the
+    // template-upgrade path (ctx.sawModelWeekly) AND teach per-model routing
+    // which window THIS request's model uses. Same label regex as updateQuota so
+    // the learned label matches the modelWeekly key it will be looked up by.
+    for (const key of Object.keys(rateLimitHeaders)) {
+      const m = /^anthropic-ratelimit-unified-(7d_[a-z0-9_]+)-(utilization|reset)$/.exec(key);
+      if (m) {
+        ctx.sawModelWeekly = true;
+        accountManager.noteModelWindow(requestModel, m[1]);
+      }
     }
     accountManager.updateQuota(account, rateLimitHeaders);
 
@@ -863,7 +894,23 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // Discard the 429 response body
       await upstreamRes.body?.cancel();
 
-      if (accountManager.isExhausted(account)) {
+      // Per-model exhaustion: this request targets a model whose weekly window
+      // is exhausted on this account, but the account's UNIFIED quota is NOT
+      // near-limit — so the upstream `unified-status: rejected` on this 429 is
+      // the model-scoped (Fable) limit, not account exhaustion. Do NOT globally
+      // throttle the account (that would block every OTHER model on it for up to
+      // 5 min); fall through to the per-request failover below instead. The
+      // account's Fable window was just marked exhausted by updateQuota, so
+      // proactive per-model routing skips it for future Fable requests until it
+      // resets — while Sonnet/Haiku keep flowing through it.
+      const modelOnlyExhausted = requestModel
+        && accountManager.isModelWindowExhausted(account, requestModel)
+        && !accountManager.isUnifiedNearQuota(account);
+      if (modelOnlyExhausted) {
+        console.log(`[TeamClaude] 429 (model-scoped quota) on "${account.name}" for "${requestModel}" — window exhausted but account otherwise OK; failing over without global throttle`);
+      }
+
+      if (accountManager.isExhausted(account) && !modelOnlyExhausted) {
         // (a) Account-level exhaustion: throttle this account (so
         // getActiveAccount skips it until it resets) and immediately
         // re-dispatch to another available account — never sleep holding the
