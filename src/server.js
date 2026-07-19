@@ -345,6 +345,35 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         return;
       }
 
+      // Refresh endpoint: force a fleet-wide quota re-measure. Localhost-only by
+      // design (auth is already skipped above for local sockets) because it spends
+      // real upstream probe requests. Useful when the background server has no TUI
+      // and a stale quota cache needs a manual nudge (e.g. after a weekly reset).
+      if (req.method === 'POST' && req.url === '/teamclaude/refresh') {
+        const count = await refreshQuotaAll();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ refreshed: count }));
+        return;
+      }
+
+      // Switch active account endpoint. Localhost-only; intended for headless
+      // (launchd) operation where the TUI's 's' key is unavailable.
+      if (req.method === 'POST' && req.url.startsWith('/teamclaude/switch')) {
+        const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+        const targetName = url.searchParams.get('name');
+        const target = targetName
+          && accountManager.accounts.find(a => a.name === targetName);
+        if (!target) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Account "${targetName}" not found` }));
+          return;
+        }
+        accountManager.currentIndex = target.index;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ currentAccount: target.name }));
+        return;
+      }
+
       // Everything below buffers a request body (the OAuth relay AND the proxied
       // path) → global admission control to bound proxy memory: inFlightProxied
       // may not exceed the fleet's useful capacity (sum of per-account caps +
@@ -374,7 +403,6 @@ export function createProxyServer(accountManager, config, hooks = {}) {
 
         // Track request
         const reqId = ++requestCounter;
-        hooks.onRequestStart?.(reqId, { method: req.method, path: req.url });
 
         // tried429/tried5xx/authRetried hold account OBJECTS (not indexes), and
         // `held` is the acquired account OBJECT — both stable across a concurrent
@@ -402,6 +430,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             return;
           }
           const body = Buffer.concat(bodyChunks);
+
+          // Surface model/effort on the TUI statline as soon as the body is
+          // available, so changing model or effort in the client reflects
+          // immediately on the active-request line.
+          const { model, effort } = parseRequestMeta(body);
+          ctx.model = model;
+          ctx.effort = effort;
+          hooks.onRequestStart?.(reqId, { method: req.method, path: req.url, model, effort });
 
           // Tie an abort signal to client disconnect so a request that's only
           // WAITING in the overflow queue is cancelled if the client goes away —
@@ -447,6 +483,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           hooks.onRequestEnd?.(reqId, {
             method: req.method, path: req.url,
             account: ctx.account, status: ctx.status,
+            model: ctx.model, effort: ctx.effort,
           });
         }
       } finally {
@@ -650,6 +687,28 @@ function parseRequestModel(body) {
     const m = JSON.parse(body.toString())?.model;
     return typeof m === 'string' && m ? m : null;
   } catch { return null; }
+}
+
+/**
+ * Parse display metadata from a buffered request body.
+ * - model: the requested model name (e.g. claude-opus-4-7).
+ * - effort: the output_config.effort level (e.g. low/medium/high/max) when sent
+ *   by clients such as Claude Code.
+ * Both are best-effort: a malformed or non-JSON body simply yields nulls.
+ */
+function parseRequestMeta(body) {
+  try {
+    const json = JSON.parse(body.toString());
+    const model = typeof json.model === 'string' && json.model ? json.model : null;
+    const effort = json.output_config?.effort
+      || json.reasoning_config?.effort
+      || json.effort
+      || null;
+    return {
+      model,
+      effort: typeof effort === 'string' && effort ? effort : null,
+    };
+  } catch { return { model: null, effort: null }; }
 }
 
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {

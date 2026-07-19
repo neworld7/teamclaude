@@ -687,7 +687,9 @@ async function statusCommand() {
       if (q.unified5h != null || q.unified7d != null || Object.keys(q.modelWeekly ?? {}).length > 0) {
         const ses = q.unified5h != null ? (q.unified5h * 100).toFixed(1) + '%' : '-';
         const wk = q.unified7d != null ? (q.unified7d * 100).toFixed(1) + '%' : '-';
+        const wkReset = q.unified7dReset ? new Date(q.unified7dReset).toISOString() : null;
         let line = `    Session:  ${ses} used    Weekly: ${wk} used`;
+        if (wkReset) line += ` (resets at ${wkReset})`;
         // Model-scoped weekly windows (7d_oi = the Fable weekly limit). Guarded
         // with ?. so a status from an older running server (no modelWeekly
         // field) still prints. Unknown labels print as-is.

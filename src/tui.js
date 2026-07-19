@@ -62,7 +62,7 @@ function formatReset(resetTs) {
   if (hrs < 24) return rm > 0 ? `${hrs}h${rm}m` : `${hrs}h`;
   const days = Math.floor(hrs / 24);
   const rh = hrs % 24;
-  return rh > 0 ? `${days}d${rh}h` : `${days}d`;
+  return `${days}d${rh}h`;
 }
 
 /**
@@ -124,6 +124,8 @@ export class TUI {
 
     this.log = [];           // completed activity entries
     this.active = new Map(); // in-flight requests
+    this.currentModel = null; // latest request model shown on the top line
+    this.currentEffort = null; // latest request effort shown on the top line
     this.mode = 'normal';    // normal | select (delete-confirm) | add | input | order
     this.selIdx = 0;         // cursor POSITION over the display list (render hint)
     this.selAcct = null;     // cursor ANCHOR: the selected account OBJECT (see _selected)
@@ -179,6 +181,8 @@ export class TUI {
 
   onRequestStart(id, info) {
     this.active.set(id, { ...info, t: timestamp(), started: Date.now(), account: null });
+    if (info.model) this.currentModel = info.model;
+    if (info.effort) this.currentEffort = info.effort;
     this.render();
   }
 
@@ -192,7 +196,9 @@ export class TUI {
     this.active.delete(id);
     const dur = r ? ((Date.now() - r.started) / 1000).toFixed(1) : '?';
     const acct = info.account || r?.account || '?';
-    this._addLog(`${info.method} ${info.path} → ${acct} (${info.status}, ${dur}s)`);
+    const meta = [info.model || r?.model, info.effort || r?.effort].filter(Boolean).join(' ');
+    const metaTag = meta ? ` ${meta}` : '';
+    this._addLog(`${info.method} ${info.path} → ${acct}${metaTag} (${info.status}, ${dur}s)`);
   }
 
   _addLog(msg) {
@@ -653,7 +659,10 @@ export class TUI {
     // ── Header
     const left = bold(' TeamClaude');
     const port = this.config.proxy?.port || 3456;
-    const right = `Port ${port} ${green('▲')} `;
+    const latest = [this.currentModel, this.currentEffort].filter(Boolean).join(' ');
+    const right = latest
+      ? `${dim(latest)}  Port ${port} ${green('▲')} `
+      : `Port ${port} ${green('▲')} `;
     lines.push(left + ' '.repeat(Math.max(1, W - vw(left) - vw(right))) + right);
     lines.push(' ' + dim('─'.repeat(W - 2)));
 
@@ -699,7 +708,9 @@ export class TUI {
       const el = ((now - r.started) / 1000).toFixed(1);
       const sp = cyan(SPINNER[this.frame]);
       const a = r.account ? ` → ${r.account}` : '';
-      lines.push(` ${sp} ${gray(r.t)}  ${r.method} ${r.path}${a} ${dim(`(${el}s...)`)}`);
+      const meta = [r.model, r.effort].filter(Boolean).join(' ');
+      const metaTag = meta ? ` ${dim(meta)}` : '';
+      lines.push(` ${sp} ${gray(r.t)}  ${r.method} ${r.path}${a}${metaTag} ${dim(`(${el}s...)`)}`);
     }
 
     // Completed log
