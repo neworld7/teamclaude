@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { unlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCacheSync } from './config.js';
-import { AccountManager } from './account-manager.js';
+import { AccountManager, coerceThreshold } from './account-manager.js';
 import { createProxyServer } from './server.js';
 import { importCredentials, loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
 import { TUI } from './tui.js';
@@ -1093,6 +1093,14 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
       if (mgr.enabled !== wantEnabled) accountManager.setEnabled(mgr, wantEnabled);
       const diskPriority = Number.isFinite(diskAcct.priority) ? Math.floor(diskAcct.priority) : null;
       if (mgr.priority !== diskPriority) accountManager.setPriority(mgr, diskPriority);
+      // Per-account quota ceiling. A plain assignment suffices — no forced
+      // re-pick: getActiveAccount already re-selects the moment the current
+      // account stops being available, which a lowered ceiling triggers on the
+      // very next request. Same coercion as the constructor, so an out-of-range
+      // disk value degrades to "inherit the fleet value" instead of stranding
+      // the account.
+      const diskThreshold = coerceThreshold(diskAcct.switchThreshold);
+      mgr.switchThreshold = diskThreshold;
       // Mirror the applied state into the in-memory config copy too. Otherwise a
       // later TUI saveConfig (for any unrelated op) would spread the pre-sync
       // enabled/priority over the disk value and silently revert a CLI change.
@@ -1100,6 +1108,8 @@ async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
       if (memAcct) {
         if (wantEnabled) delete memAcct.enabled; else memAcct.enabled = false;
         if (diskPriority === null) delete memAcct.priority; else memAcct.priority = diskPriority;
+        if (diskThreshold === null) delete memAcct.switchThreshold;
+        else memAcct.switchThreshold = diskThreshold;
       }
     }
 

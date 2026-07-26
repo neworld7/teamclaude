@@ -432,3 +432,66 @@ test('getStatus exposes modelWeekly as a detached copy', () => {
   assert.equal(am.accounts[0].quota.modelWeekly['7d_oi'].utilization, 0.94,
     'mutating the snapshot must not reach live account state');
 });
+
+// ── per-account switchThreshold ───────────────────────────────────────────
+// A per-account ceiling holds ONE account below the fleet default (keep a
+// reserve there) while everything else drains to the global value. Regressions
+// here are silent — the account keeps serving past its reserve, or the fleet
+// stops early — so each direction is pinned explicitly.
+
+test('a per-account ceiling binds before the fleet ceiling', () => {
+  const accts = makeAccounts(2);
+  accts[0].switchThreshold = 0.90;              // reserve 10% on this one
+  const am = new AccountManager(accts, 1.0);    // fleet drains to 100%
+  setWeekly(am, 0, 0.93, 3 * HOUR);
+  setWeekly(am, 1, 0.93, 3 * HOUR);
+  assert.equal(am._isNearQuota(am.accounts[0]), true,
+    'past its OWN lower ceiling → near-quota');
+  assert.equal(am._isNearQuota(am.accounts[1]), false,
+    'identical utilization under the fleet ceiling stays usable');
+});
+
+test('an account with no ceiling of its own inherits the fleet value', () => {
+  const am = new AccountManager(makeAccounts(1), 0.90);
+  setWeekly(am, 0, 0.93, 3 * HOUR);
+  assert.equal(am.accounts[0].switchThreshold, null,
+    'unset stays null rather than being frozen to the fleet number');
+  assert.equal(am._isNearQuota(am.accounts[0]), true);
+});
+
+test('an out-of-range ceiling degrades to the fleet value instead of stranding the account', () => {
+  const accts = makeAccounts(4);
+  accts[0].switchThreshold = 0;        // the dangerous one: would read as always-exhausted
+  accts[1].switchThreshold = -0.5;
+  accts[2].switchThreshold = 1.5;
+  accts[3].switchThreshold = 'nope';
+  const am = new AccountManager(accts, 0.98);
+  for (const a of am.accounts) assert.equal(a.switchThreshold, null);
+  setWeekly(am, 0, 0.10, 3 * HOUR);
+  assert.equal(am._isNearQuota(am.accounts[0]), false,
+    'a 0 ceiling must never make a barely-used account look exhausted');
+});
+
+test('selection skips an account past its own ceiling even when the fleet would allow it', () => {
+  const accts = makeAccounts(2);
+  accts[0].switchThreshold = 0.90;
+  const am = new AccountManager(accts, 1.0);
+  // acct-0 would win use-or-lose outright (weekly resets soonest) — only its
+  // own ceiling keeps it out, which is exactly the behaviour being pinned.
+  setWeekly(am, 0, 0.93, 1 * HOUR);
+  setWeekly(am, 1, 0.50, 8 * HOUR);
+  setSession(am, 0, 0.20, 2 * HOUR);
+  setSession(am, 1, 0.20, 2 * HOUR);
+  assert.equal(am.getActiveAccount()?.name, 'acct-1');
+});
+
+test('getStatus exposes the per-account ceiling for out-of-class consumers', () => {
+  const accts = makeAccounts(2);
+  accts[0].switchThreshold = 0.90;
+  const am = new AccountManager(accts, 1.0);
+  const s = am.getStatus();
+  assert.equal(s.accounts[0].switchThreshold, 0.90,
+    'computeRetryAfter reads this to apply the same ceiling the manager used');
+  assert.equal(s.accounts[1].switchThreshold, null);
+  assert.equal(s.switchThreshold, 1.0, 'fleet value still reported at top level');
+});

@@ -5,6 +5,16 @@ function coerceMaxConcurrent(value, fallback) {
   return Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
+/**
+ * Coerce a per-account quota ceiling to (0, 1], else null — null meaning "no
+ * override", so the fleet-wide switchThreshold applies. 0 is rejected on
+ * purpose: it would make every measured account read as near-quota and strand
+ * the entire fleet on a single typo.
+ */
+export function coerceThreshold(value) {
+  return Number.isFinite(value) && value > 0 && value <= 1 ? value : null;
+}
+
 function emptyQuota() {
   return {
     // Standard API rate limits (API key accounts)
@@ -61,6 +71,11 @@ export class AccountManager {
       // means "no preference" — selection then falls back to use-or-lose. So a
       // config with no priorities behaves exactly as before.
       priority: Number.isFinite(acct.priority) ? Math.floor(acct.priority) : null,
+      // Per-account quota ceiling, overriding the fleet-wide switchThreshold.
+      // Null/unset → inherit the global value, so a config setting none behaves
+      // exactly as before. Use it to hold one account below the fleet default
+      // (e.g. 0.90 to keep a reserve) while the rest drain to the global ceiling.
+      switchThreshold: coerceThreshold(acct.switchThreshold),
       quota: emptyQuota(),
       usage: {
         totalInputTokens: 0,
@@ -722,6 +737,16 @@ export class AccountManager {
     return true;
   }
 
+  /**
+   * The quota ceiling that applies to `account`: its own override when set,
+   * else the fleet-wide switchThreshold. Every availability comparison routes
+   * through here, so a per-account ceiling is honored uniformly — and any
+   * comparison added later inherits the same rule for free.
+   */
+  _threshold(account) {
+    return account?.switchThreshold ?? this.switchThreshold;
+  }
+
   _isNearQuota(account) {
     const q = account.quota;
     const now = Date.now();
@@ -786,19 +811,21 @@ export class AccountManager {
       q.resetsAt = future.length ? new Date(Math.min(...future)).toISOString() : null;
     }
 
+    const threshold = this._threshold(account);
+
     // Unified quotas (Claude Max) — utilization is already 0-1
-    if (q.unified5h != null && q.unified5h >= this.switchThreshold) return true;
-    if (q.unified7d != null && q.unified7d >= this.switchThreshold) return true;
+    if (q.unified5h != null && q.unified5h >= threshold) return true;
+    if (q.unified7d != null && q.unified7d >= threshold) return true;
 
     // Standard quotas (API key accounts)
     if (q.tokensLimit != null && q.tokensRemaining != null) {
       const used = 1 - (q.tokensRemaining / q.tokensLimit);
-      if (used >= this.switchThreshold) return true;
+      if (used >= threshold) return true;
     }
 
     if (q.requestsLimit != null && q.requestsRemaining != null) {
       const used = 1 - (q.requestsRemaining / q.requestsLimit);
-      if (used >= this.switchThreshold) return true;
+      if (used >= threshold) return true;
     }
 
     return false;
@@ -988,7 +1015,7 @@ export class AccountManager {
     if (!labels) return false;
     for (const label of labels) {
       const win = account.quota.modelWeekly[label];
-      if (win && win.utilization != null && win.utilization >= this.switchThreshold) return true;
+      if (win && win.utilization != null && win.utilization >= this._threshold(account)) return true;
     }
     return false;
   }
@@ -1105,6 +1132,7 @@ export class AccountManager {
       status: 'active',
       enabled: acctData.enabled !== false,
       priority: Number.isFinite(acctData.priority) ? Math.floor(acctData.priority) : null,
+      switchThreshold: coerceThreshold(acctData.switchThreshold),
       quota: emptyQuota(),
       usage: { totalInputTokens: 0, totalOutputTokens: 0, totalRequests: 0, lastUsed: null },
       rateLimitedUntil: null,
@@ -1303,6 +1331,10 @@ export class AccountManager {
         status: a.status,
         enabled: a.enabled !== false,
         priority: a.priority ?? null,
+        // Per-account ceiling (null = inherits the fleet-wide value). Exposed so
+        // out-of-class consumers — computeRetryAfter in server.js, the TUI — can
+        // apply the SAME ceiling this manager uses instead of assuming the global.
+        switchThreshold: a.switchThreshold ?? null,
         // Deep-copy the nested modelWeekly map — the shallow quota spread would
         // otherwise hand callers a live reference into account state.
         quota: {

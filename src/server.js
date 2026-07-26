@@ -1344,15 +1344,20 @@ function computeRetryAfter(accounts, threshold = 0.98) {
   const consider = ms => { if (ms > 0 && ms < soonest) soonest = ms; };
   for (const acct of accounts) {
     if (acct.enabled === false || acct.status === 'error') continue;
+    // A per-account ceiling wins over the fleet default (getStatus exposes it,
+    // null when unset). Without this an account held at a LOWER ceiling reads as
+    // quota-healthy here and collapses to the 60s fallback below, advertising a
+    // retry-after long before its window actually frees.
+    const t = acct.switchThreshold ?? threshold;
     // freeAt = max(throttle, every over-threshold quota reset). The account is
     // blocked until the LAST of these clears; taking the min across accounts
     // then gives the soonest the fleet has anything to serve.
     let freeAt = 0;
     if (acct.rateLimitedUntil) freeAt = Math.max(freeAt, new Date(acct.rateLimitedUntil).getTime());
     const q = acct.quota || {};
-    if (q.unified5h != null && q.unified5h >= threshold && q.unified5hReset)
+    if (q.unified5h != null && q.unified5h >= t && q.unified5hReset)
       freeAt = Math.max(freeAt, q.unified5hReset);
-    if (q.unified7d != null && q.unified7d >= threshold && q.unified7dReset)
+    if (q.unified7d != null && q.unified7d >= t && q.unified7dReset)
       freeAt = Math.max(freeAt, q.unified7dReset);
     // Standard windows reset independently — use each window's OWN reset
     // (falling back to the collapsed resetsAt for snapshots predating the
@@ -1360,11 +1365,11 @@ function computeRetryAfter(accounts, threshold = 0.98) {
     // resetsAt's preference for the sooner token reset.
     const tokensReset = q.tokensReset || q.resetsAt;
     if (q.tokensLimit != null && q.tokensRemaining != null && tokensReset
-        && 1 - q.tokensRemaining / q.tokensLimit >= threshold)
+        && 1 - q.tokensRemaining / q.tokensLimit >= t)
       freeAt = Math.max(freeAt, new Date(tokensReset).getTime());
     const requestsReset = q.requestsReset || q.resetsAt;
     if (q.requestsLimit != null && q.requestsRemaining != null && requestsReset
-        && 1 - q.requestsRemaining / q.requestsLimit >= threshold)
+        && 1 - q.requestsRemaining / q.requestsLimit >= t)
       freeAt = Math.max(freeAt, new Date(requestsReset).getTime());
     if (freeAt > 0) consider(freeAt - now);
     else consider(60_000); // quota-healthy (merely capped/queued): a slot frees in seconds — cap the fleet wait at the short fallback
